@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""XDNode Check: local Linux inventory and explicit outbound HTTPS checks."""
+"""XDNode Check: local Linux inventory and opt-in checks of this VPS's exits."""
 import argparse
+import base64
 from dataclasses import dataclass, field
 import datetime as dt
 import getpass
@@ -13,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
@@ -20,7 +22,7 @@ import time
 import unicodedata
 import warnings
 
-VERSION = '1.1.0'
+VERSION = '1.2.1'
 # Deliberately no arbitrary URL, port or shell command parameters.
 SITES = {
     'Google': 'https://www.google.com/generate_204',
@@ -29,8 +31,25 @@ SITES = {
     'Antigravity': 'https://antigravity.google/',
     'GitHub': 'https://github.com/',
 }
+EXTRA_SITES = {
+    'ChatGPT': 'https://chatgpt.com/',
+    'YouTube': 'https://www.youtube.com/',
+    'Netflix': 'https://www.netflix.com/',
+    'Disney+': 'https://www.disneyplus.com/',
+    'Prime Video': 'https://www.primevideo.com/',
+    'TikTok': 'https://www.tiktok.com/',
+    'Reddit': 'https://www.reddit.com/',
+}
 GEO = 'https://api.ip.sb/geoip'
+IPQUERY = 'https://api.ipquery.io/?format=json'
+IPWHOIS = 'https://ipwho.is/'
+TORCHECK = 'https://check.torproject.org/api/ip'
+MAXMIND = 'https://geolite.info/geoip/v2.1/city/me'
+IPAPI = 'https://api.ipapi.is/'
+ZEN = 'https://apibl.spamhaus.net/lookup/v1/zen/'
+SMTP_HOST = 'aspmx.l.google.com'
 ABUSE = 'https://api.abuseipdb.com/api/v2/check'
+FOCUS_SITES = ('Gemini', 'AI Studio', 'Antigravity')
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C', 'HOME': '/nonexistent'}
 
 
@@ -39,7 +58,7 @@ def run(*args, stdin=None, timeout=10):
     try:
         result = subprocess.run(args, input=stdin or '', capture_output=True, timeout=timeout,
                                 encoding='utf-8', errors='replace', env=ENV, check=False)
-        return result.returncode, result.stdout.strip()
+        return result.returncode, result.stdout.rstrip()
     except subprocess.TimeoutExpired:
         return 124, ''
     except OSError:
@@ -57,7 +76,7 @@ def label(value):
     # Disallow control sequences, IP literals and arbitrary long provider strings.
     if not isinstance(value, str) or not value:
         return '未知'
-    value = ''.join(c for c in value if c.isprintable())
+    value = ''.join(c for c in value[:128] if c.isprintable())
     value = re.sub(r'\d+(?:\.\d+){3}|[\da-fA-F]*:[\da-fA-F:]+', '***', value)
     return value[:64] or '未知'
 
@@ -261,6 +280,7 @@ class WebStats:
     accepted: int = 0
     timeouts: int = 0
     times: list = field(default_factory=list)
+    focus: dict = field(default_factory=dict)
 
     def add(self, code, values):
         self.attempts += 1
@@ -291,15 +311,20 @@ def site_status(codes, n):
     return ('需检查' if len(set(codes)) == 1 else '响应不一'), 'warn'
 
 
-def https_summary(family, count, out=None, details=False):
+def https_summary(family, count, out=None, details=False, quality=False):
     out = out or Report()
-    out.section(f'IPv{family} / HTTPS')
+    sites = {**SITES, **EXTRA_SITES} if quality else SITES
+    if quality:
+        out.section(f'IPv{family} / 五、流媒体与 AI')
+        out.note('仅测 HTTPS 响应，不验证地区版权、登录或账号资格。')
+    else:
+        out.section(f'IPv{family} / HTTPS')
     if out.width >= 64:
         out.row('站点', '结果      状态码       响应    中位耗时', 'hint')
     else:
         out.note('结果 / 状态码 / 响应 / 中位耗时')
     stats = WebStats()
-    for site, url in SITES.items():
+    for site, url in sites.items():
         samples, codes = [], []
         for i in range(count):
             if i:
@@ -312,11 +337,16 @@ def https_summary(family, count, out=None, details=False):
                 samples.append(values)
         out.progress('')
         status, tone = site_status(codes, len(samples))
+        if quality and status == '正常':
+            status = '已响应'
         mixed = len(set(codes)) > 1
         code = '多种' if mixed else ('HTTP ' + codes[0] if samples else codes[0])
         times = [s[-1] for s in samples]
         elapsed = f'{statistics.median(times):.1f} ms' if times else '--'
         ratio = f'{len(samples)}/{count}'
+        if quality and site in FOCUS_SITES:
+            result = codes[0] if not mixed else '混合'
+            stats.focus[site] = f'{result} {ratio} {elapsed}' if times else f'{status} {ratio}'
         if out.width >= 64:
             line = f'{padded(status, 8)}  {padded(code, 10)}  {ratio:>5}  {elapsed:>10}'
         else:
@@ -349,48 +379,411 @@ def compare(out, ipv4, ipv6):
         out.row(title, padded(left, col) + right)
 
 
-def api(family, url, *args, stdin=None):
-    rc, body = curl(family, url, '--fail', '--max-filesize', '65536', '--header',
-                    'Accept: application/json', *args, stdin=stdin)
+class LookupFailed(ValueError):
+    """Only short, local diagnostics may be printed, never remote payloads."""
+
+
+class LookupTimeout(LookupFailed):
+    pass
+
+
+def api(family, url, *args, stdin=None, statuses=('200',)):
+    rc, text = curl(family, url, '--max-filesize', '65536', '--header', 'Accept: application/json',
+                    '--write-out', '\n%{http_code}', *args, stdin=stdin)
+    if rc in (28, 124):
+        raise LookupTimeout('请求超时')
     if rc:
-        raise ValueError(f'curl:{rc}')
-    data = json.loads(body)
-    if not isinstance(data, dict):
+        reason = {6: '解析失败', 7: '连接失败', 60: '证书校验失败', 63: '响应过大'}
+        raise LookupFailed(f'{reason.get(rc, "请求失败")} curl:{rc}')
+    body, sep, status = text.rpartition('\n')
+    if not sep or not re.fullmatch(r'[1-5][0-9]{2}', status):
+        raise LookupFailed('未取得 HTTP 状态')
+    if status not in statuses:
+        hint = {'401': '认证失败', '403': '访问被拒绝', '429': '请求限流'}.get(status, '响应异常')
+        raise LookupFailed(f'HTTP {status} {hint}')
+    if len(body.encode('utf-8')) > 65536:
+        raise LookupFailed('响应过大')
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        raise LookupFailed('不是有效 JSON') from None
+    if (not isinstance(data, dict) or data.get('error') or data.get('error_code')
+            or data.get('success') is False):
+        raise LookupFailed('接口未返回有效数据')
+    return status, data
+
+
+def public_address(value, family):
+    if not isinstance(value, str) or '%' in value:
         raise ValueError
-    return data
+    address = ipaddress.ip_address(value)
+    if (address.version != family or not address.is_global or address.is_multicast
+            or address.is_reserved or getattr(address, 'ipv4_mapped', None) is not None):
+        raise ValueError
+    return address
+
+
+def obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def read_exit(family, url, header=None):
+    # Ask for the caller only. Keys go to their own endpoint via curl's stdin.
+    flags = ('--header', '@-') if header else ()
+    _, data = api(family, url, *flags, stdin=header)
+    if url == MAXMIND:
+        raw = obj(data.get('traits')).get('ip_address')
+    elif url == TORCHECK:
+        raw = data.get('IP')
+        if type(data.get('IsTor')) is not bool:
+            raise LookupFailed('缺少有效的 Tor 标记')
+    else:
+        raw = data.get('ip')
+    if url == IPWHOIS and data.get('success') is not True:
+        raise LookupFailed('缺少成功标记')
+    try:
+        return public_address(raw, family), data
+    except ValueError:
+        raise LookupFailed(f'未取得有效的公网 IPv{family} 地址') from None
+
+
+def show_geo(out, data, quality=False):
+    asn = str(data.get('asn', ''))
+    asn = 'AS' + asn if re.fullmatch(r'[0-9]{1,10}', asn) else '未知'
+    places = [label(data.get(k)) for k in ('country_code', 'region', 'city') if data.get(k)]
+    out.row('IP.SB 归属地' if quality else '归属地', ' / '.join(dict.fromkeys(places)) or '未知')
+    if quality and data.get('timezone'):
+        out.row('IP.SB 时区', label(data['timezone']))
+    out.row('自治系统', f'{asn}  {label(data.get("asn_organization"))}')
+    out.row('运营商', label(data.get('isp')))
+
+
+def abuse_lookup(address, key):
+    try:
+        _, data = api(address.version, ABUSE, '--get', '--data-urlencode', f'ipAddress={address}',
+                      '--data', 'maxAgeInDays=90', '--header', '@-', stdin=f'Key: {key}\n')
+        info = data['data']
+        score, reports = info['abuseConfidenceScore'], info['totalReports']
+        if (public_address(info['ipAddress'], address.version) != address or type(score) is not int
+                or not 0 <= score <= 100 or type(reports) is not int or reports < 0):
+            raise ValueError
+        return info, ''
+    except LookupFailed as error:
+        return {}, str(error)
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return {}, '数据不完整或地址不匹配'
+
+
+def show_abuse(out, info, error):
+    if info:
+        out.row('AbuseIPDB', f'90 天举报 {info["totalReports"]} 条  /  置信分 {info["abuseConfidenceScore"]}/100')
+        out.note('举报记录不是账号风险评分。')
+    else:
+        out.row('AbuseIPDB', f'查询失败（{error}），不代表零举报', 'warn')
 
 
 def lookup(family, reveal, key, out=None):
     out = out or Report()
     out.section(f'IPv{family} / 出口信息')
     try:
-        data = api(family, GEO)
-        address = ipaddress.ip_address(str(data['ip']))
-        if address.version != family or not address.is_global or '%' in str(address) or address.is_multicast:
-            raise ValueError
-    except (ValueError, KeyError, RecursionError):
-        out.row('IP.SB', '未获得有效公网地址，跳过归属与信誉查询', 'warn')
+        address, data = read_exit(family, GEO)
+    except LookupFailed as error:
+        out.row('IP.SB', f'{error}，跳过归属与信誉查询', 'warn')
         return
     out.row('出口 IP (IP.SB)', str(address) if reveal else '已隐藏', 'line')
-    asn = str(data.get('asn', ''))
-    asn = 'AS' + asn if re.fullmatch(r'[0-9]{1,10}', asn) else '未知'
-    places = [label(data.get(k)) for k in ('country_code', 'region', 'city') if data.get(k)]
-    out.row('归属地', ' / '.join(dict.fromkeys(places)) or '未知')
-    out.row('自治系统', f'{asn}  {label(data.get("asn_organization"))}')
-    out.row('运营商', label(data.get('isp')))
-    if key is None:
-        return
+    show_geo(out, data)
+    if key is not None:
+        show_abuse(out, *abuse_lookup(address, key))
+
+
+def flag(value):
+    # False is a negative match. Missing values, 0, "false", etc. are not.
+    return '是' if value is True else '否' if value is False else '未知'
+
+
+def show_maxmind(out, data, details):
+    country = label(obj(data.get('country')).get('iso_code'))
+    registered = label(obj(data.get('registered_country')).get('iso_code'))
+    names = obj(obj(data.get('city')).get('names'))
+    city = label(names.get('zh-CN') or names.get('en'))
+    loc = obj(data.get('location'))
+    out.row('MaxMind GeoLite', f'使用地 {country} / {city}  注册地 {registered}')
+    out.row('时区 (MaxMind)', label(loc.get('time_zone')))
+    lat, lon = loc.get('latitude'), loc.get('longitude')
+    radius = loc.get('accuracy_radius')
+    if (details and type(lat) in (float, int) and type(lon) in (float, int)
+            and -90 <= lat <= 90 and -180 <= lon <= 180 and type(radius) is int and 0 < radius <= 65535):
+        out.row('估算区域中心', f'{lat:.3f}, {lon:.3f}  半径约 {radius} km')
+        out.note('这是数据库的估算区域，不是实际机柜位置。')
+
+
+@dataclass
+class ExitInfo:
+    address: object = None
+    records: dict = field(default_factory=dict)
+    conflict: bool = False
+
+    @property
+    def verified(self):
+        return None if self.conflict else self.address
+
+    @property
+    def risk(self):
+        return obj(self.records.get(IPQUERY, {}).get('risk'))
+
+    @property
+    def score(self):
+        value = self.risk.get('risk_score')
+        return f'{value}/100' if type(value) is int and 0 <= value <= 100 else '未知'
+
+    def countries(self):
+        # Compare usage countries only. Never mix in the registration country.
+        fields = [self.records.get(GEO, {}).get('country_code'),
+                  obj(self.records.get(IPQUERY, {}).get('location')).get('country_code'),
+                  self.records.get(IPWHOIS, {}).get('country_code'),
+                  obj(self.records.get(MAXMIND, {}).get('country')).get('iso_code'),
+                  obj(self.records.get(IPAPI, {}).get('location')).get('country_code')]
+        return [v.upper() for v in fields if isinstance(v, str) and re.fullmatch('[A-Za-z]{2}', v)]
+
+    def comparison(self):
+        if self.conflict:
+            return '出口不一致', 'warn'
+        codes = self.countries()
+        if not codes:
+            return '未知', 'warn'
+        if len(set(codes)) > 1:
+            return '/'.join(dict.fromkeys(codes)) + ' 不一致', 'warn'
+        return (f'{codes[0]} · {len(codes)} 个来源一致', 'line') if len(codes) > 1 else (f'{codes[0]} · 单一来源', '')
+
+
+def collect_exit(family, reveal, headers, cross_check, out):
+    sources = [('IP.SB', GEO), ('IPQuery', IPQUERY)]
+    if cross_check:
+        sources += [('IPWHOIS', IPWHOIS), ('Tor Project', TORCHECK)]
+    if MAXMIND in headers:
+        sources.append(('MaxMind', MAXMIND))
+    if IPAPI in headers:
+        sources.append(('ipapi.is', IPAPI))
+    info = ExitInfo()
+    for name, url in sources:
+        out.progress(f' IPv{family}  {name} ...')
+        try:
+            try:
+                current, data = read_exit(family, url, headers.get(url))
+            except LookupTimeout:
+                if url in headers:
+                    raise
+                out.progress('')
+                out.row(name, '首次超时，补试 1 次', 'warn')
+                time.sleep(0.5)
+                current, data = read_exit(family, url)
+        except LookupFailed as error:
+            out.progress('')
+            out.row(name, f'未知（{error}）', 'warn')
+            continue
+        out.progress('')
+        if info.address is None:
+            info.address = current
+            out.row('出口 IP', f'{current if reveal else "已隐藏"}  /  {name}', 'line')
+        elif info.address != current:
+            out.row(name, '出口地址不一致，不合并该来源', 'warn')
+            info.conflict = True
+            continue
+        info.records[url] = data
+    if info.conflict:
+        out.note('各来源返回的地址不同，跳过按地址查询的信誉及名单检查。')
+    elif info.address is None:
+        out.row('出口 IP', '未知（仍继续测试站点）', 'warn')
+    return info
+
+
+def quality_info(family, reveal, key, headers, details, out, cross_check=False):
+    out.section(f'IPv{family} / 一、基础信息')
+    info = collect_exit(family, reveal, headers, cross_check, out)
+    records, address = info.records, info.verified
+    if GEO in records:
+        show_geo(out, records[GEO], quality=True)
+    if IPQUERY in records:
+        loc = obj(records[IPQUERY].get('location'))
+        out.row('IPQuery', ' / '.join(label(loc.get(k)) for k in ('country_code', 'city', 'timezone')))
+        isp = obj(records[IPQUERY].get('isp'))
+        if GEO not in records or details:
+            out.row('IPQuery 网络', f'{label(isp.get("asn"))}  {label(isp.get("org"))}')
+    if IPWHOIS in records:
+        who = records[IPWHOIS]
+        country, city = label(who.get('country_code')), label(who.get('city'))
+        out.row('IPWHOIS', f'{country} / {city} / {label(obj(who.get("timezone")).get("id"))}')
+        if details or not (GEO in records or IPQUERY in records):
+            network = obj(who.get('connection'))
+            asn = network.get('asn')
+            prefix = f'AS{asn}' if type(asn) is int and 0 < asn < 2**32 else '未知'
+            out.row('IPWHOIS 网络', f'{prefix}  {label(network.get("org"))}')
+    if MAXMIND in records:
+        show_maxmind(out, records[MAXMIND], details)
+    elif MAXMIND not in headers:
+        out.row('GeoLite 直查', '未查询（可选 --maxmind）', 'hint')
+
+    out.row('使用地对照', *info.comparison())
+    if GEO in records and MAXMIND in records:
+        out.note('IP.SB 与 GeoLite 的地理数据可能同源，不能当作独立证据。')
+    risk = info.risk
+    ipapi = records.get(IPAPI, {})
+    company = obj(ipapi.get('company'))
+    abuse, error = abuse_lookup(address, key) if key and address is not None else ({}, '')
+    out.section(f'IPv{family} / 二、IP 类型属性')
+    out.row('IPQuery', f'机房 {flag(risk.get("is_datacenter"))}  移动网络 {flag(risk.get("is_mobile"))}')
+    if ipapi:
+        out.row('ipapi.is', f'机房 {flag(ipapi.get("is_datacenter"))}  公司类型 {label(company.get("type"))}')
+        out.row('ipapi.is 归属', f'使用地 {label(obj(ipapi.get("location")).get("country_code"))}  '
+                f'ASN 类型 {label(obj(ipapi.get("asn")).get("type"))}')
+    if abuse:
+        out.row('AbuseIPDB 用途', label(abuse.get('usageType')))
+    out.note('机房未命中不代表住宅 IP。')
+
+    out.section(f'IPv{family} / 三、风险评分')
+    if info.score != '未知':
+        out.row('IPQuery', f'{info.score}（策略分，非概率）', 'line')
+    else:
+        out.row('IPQuery', '未知（无有效评分）', 'warn')
+    if ipapi:
+        ratio = company.get('abuser_score')
+        match = re.fullmatch(r'(0(?:\.[0-9]{1,10})?|1(?:\.0+)?) \((Very Low|Low|Elevated|High|Very High)\)',
+                             ratio) if isinstance(ratio, str) else None
+        out.row('ipapi.is 网段', f'{float(match[1]):.2%} ({match[2]})' if match else '未知')
+        out.note('公司网段的滥用地址占比，不是单个 IP 的风险概率。')
+    if not key:
+        out.row('AbuseIPDB', '未查询（可选 --reputation）', 'hint')
+    elif address is None:
+        out.row('AbuseIPDB', '未查询（无可确认的出口地址）', 'warn')
+    else:
+        show_abuse(out, abuse, error)
+
+    out.section(f'IPv{family} / 四、风险因子')
+    for name, values in [('IPQuery', risk), ('ipapi.is', ipapi)]:
+        if name == 'ipapi.is' and IPAPI not in headers:
+            out.row(name, '未查询（可选 --ipapi）', 'hint')
+            continue
+        indicators = [('代理', 'is_proxy'), ('VPN', 'is_vpn'), ('Tor', 'is_tor')]
+        out.row(name, '  '.join(f'{title} {flag(values.get(k))}' for title, k in indicators))
+    if TORCHECK in records:
+        tor = records[TORCHECK]['IsTor']
+        out.row('Tor Project', '本次请求识别为 Tor 出口' if tor else '本次请求未识别为 Tor 出口', 'warn' if tor else '')
+        if type(risk.get('is_tor')) is bool and tor != risk['is_tor']:
+            out.note('Tor 标记有差异：IPQuery 的地址分类与本次请求判断不同。')
+    if ipapi:
+        crawler = ipapi.get('is_crawler')
+        bot = '是' if isinstance(crawler, str) and crawler.strip() else flag(crawler)
+        out.row('ipapi.is 补充', f'滥用 {flag(ipapi.get("is_abuser"))}  爬虫 {bot}')
+    if abuse:
+        out.row('AbuseIPDB', f'Tor {flag(abuse.get("isTor"))}')
+    out.note('“否”只表示该库未命中。各来源独立展示，不合成总分。')
+    return info
+
+
+def compare_quality(out, exits, results, cross_check=False):
+    out.section('双栈对比 / 出口与 AI')
+    rows = {'使用地': [], '机房': [], '代理 / VPN': [], 'Tor (IPQuery)': []}
+    if cross_check:
+        rows['Tor Project'] = []
+    rows['IPQuery 分值'] = []
+    for family in (4, 6):
+        info = exits[family]
+        risk = info.risk if not info.conflict else {}
+        rows['使用地'].append(info.comparison()[0])
+        rows['机房'].append(flag(risk.get('is_datacenter')))
+        rows['代理 / VPN'].append(f'{flag(risk.get("is_proxy"))} / {flag(risk.get("is_vpn"))}')
+        rows['Tor (IPQuery)'].append(flag(risk.get('is_tor')))
+        if cross_check:
+            tor = info.records.get(TORCHECK, {}).get('IsTor')
+            rows['Tor Project'].append('未知' if info.conflict else flag(tor))
+        rows['IPQuery 分值'].append('未知' if info.conflict else info.score)
+        for name in FOCUS_SITES:
+            rows.setdefault(name, []).append(results[family].focus.get(name, '未测'))
+    col = (out.width - out.key_width - 2) // 2
+    if out.width >= 60:
+        print(' ' * (out.key_width + 2) + out.paint(padded('IPv4', col) + 'IPv6', 'title'))
+    for name, (v4, v6) in rows.items():
+        if out.width < 60 or max(cells(v4), cells(v6)) >= col:
+            out.row(name, f'v4: {v4}  |  v6: {v6}')
+        else:
+            out.row(name, padded(v4, col) + v6)
+    out.note('机房、代理、VPN 与分值取自 IPQuery。未知不等于否。')
+    out.note('AI 站点：状态码、响应次数/请求次数、耗时中位数。')
+
+
+def smtp_connect(family):
+    # Limit both name resolution and the one TCP handshake. No SMTP commands.
+    rc, text = run('getent', f'ahostsv{family}', SMTP_HOST, timeout=5)
+    if not rc:
+        for row in text.splitlines():
+            parts = row.split()
+            if len(parts) < 2 or parts[1] != 'STREAM':
+                continue
+            try:
+                target = public_address(parts[0], family)
+            except ValueError:
+                continue
+            try:
+                af = socket.AF_INET6 if family == 6 else socket.AF_INET
+                with socket.socket(af, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(4)
+                    sock.connect((str(target), 25))
+                return '握手成功', 'good'
+            except socket.timeout:
+                return '握手超时', 'warn'
+            except OSError:
+                return '未建立 TCP 连接', 'warn'
+    return '未知（解析失败、缺少 getent 或无对应公网地址）', 'warn'
+
+
+def zen_lookup(address, header):
+    # Use the subscriber's HTTPS API, not public DNS mirrors or an untrusted relay.
+    codes = {1002: 'SBL', 1003: 'CSS', 1004: 'XBL', 1009: 'DROP',
+             1010: 'PBL', 1011: 'PBL', 1030: 'BCL'}
     try:
-        info = api(family, ABUSE, '--get', '--data-urlencode', f'ipAddress={address}',
-                   '--data', 'maxAgeInDays=90', '--header', '@-', stdin=f'Key: {key}\n')['data']
-        score, reports = info['abuseConfidenceScore'], info['totalReports']
-        if (ipaddress.ip_address(str(info['ipAddress'])) != address or type(score) is not int
-                or not 0 <= score <= 100 or type(reports) is not int or reports < 0):
-            raise ValueError
-        out.row('AbuseIPDB', f'90 天举报 {reports} 条  /  置信分 {score}/100')
-        out.note('举报记录不是账号风险评分。')
-    except (KeyError, TypeError, ValueError, RecursionError):
-        out.row('AbuseIPDB', '查询失败或数据不匹配，不代表零举报', 'warn')
+        status, data = api(address.version, ZEN + str(address), '--header', '@-',
+                           stdin=header, statuses=('200', '404'))
+    except LookupFailed as error:
+        return f'未知（{error}）', 'warn'
+    if status == '404' and data == {'status': 404}:
+        return '未命中 ZEN（仅此列表）', 'line'
+    hits = data.get('resp')
+    if (status == '200' and data.get('status') == 200 and isinstance(hits, list)
+            and hits and all(type(x) is int and x in codes for x in hits)):
+        return '命中 ' + ' / '.join(sorted({codes[x] for x in hits})), 'warn'
+    return '未知（请检查 HTTPS 查询权限、额度或响应）', 'warn'
+
+
+def mail_summary(family, address, mail, zen_header, out):
+    out.section(f'IPv{family} / 六、邮件与名单')
+    if mail:
+        out.row('Google MX :25', *smtp_connect(family))
+        out.note('仅测试单一目标，不发邮件。失败不等于服务商封禁 25 端口。')
+    else:
+        out.row('TCP/25 出站', '未检测（可选 --mail）', 'hint')
+    if not zen_header:
+        out.row('Spamhaus ZEN', '未查询（--zen 需 HTTPS 查询权限）', 'hint')
+    elif address is None:
+        out.row('Spamhaus ZEN', '未查询（无可确认的出口地址）', 'warn')
+    else:
+        result, tone = zen_lookup(address, zen_header)
+        out.row('Spamhaus ZEN', result, tone)
+        if 'PBL' in result:
+            out.note('PBL 表示邮件直投策略限制，本身不是滥用证据。')
+
+
+def secret(parser, name, pattern=r'[a-zA-Z0-9._~-]{12,256}'):
+    if not sys.stdin.isatty():
+        parser.error('需要交互式终端输入密钥。')
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', getpass.GetPassWarning)
+        try:
+            value = getpass.getpass(name + '（不显示，仅本次使用）：')
+        except (getpass.GetPassWarning, EOFError, OSError):
+            parser.error('无法安全读取密钥。')
+    if not re.fullmatch(pattern, value):
+        parser.error(name + ' 格式无效。')
+    return value
 
 
 def main():
@@ -403,73 +796,90 @@ def main():
     group.add_argument('-6', dest='families', action='store_const', const=(6,), help='路由和联网检查仅 IPv6')
     parser.set_defaults(families=(4, 6))
     parser.add_argument('-a', '--all', action='store_true', help='一键联网：--geo --web，默认双栈，不自动查信誉库')
+    parser.add_argument('--quality', action='store_true', help='扩展联网：IP.SB、IPQuery 及 12 个站点，默认双栈，各 1 次')
+    parser.add_argument('--cross-check', action='store_true', help='配合 --quality：另向 IPWHOIS 和 Tor Project 复核本机出口，无需密钥')
+    parser.add_argument('--maxmind', action='store_true', help='配合 --quality：直查 GeoLite City，需账号 ID 和许可密钥')
+    parser.add_argument('--ipapi', action='store_true', help='配合 --quality：查询 ipapi.is，需 API Key')
+    parser.add_argument('--mail', action='store_true', help='配合 --quality：仅尝试连接 Google MX 的 TCP 25 端口')
+    parser.add_argument('--zen', action='store_true', help='配合 --quality：将出口 IP 提交到 Spamhaus ZEN，需 HTTPS 查询密钥')
     parser.add_argument('--details', action='store_true', help='展开逐次状态码和 DNS、TCP、TLS 各段耗时')
     parser.add_argument('--no-color', action='store_true', help='关闭颜色和动态进度，适合复制输出')
     parser.add_argument('--web', action='store_true', help='联网：向五个固定站点发 HTTPS HEAD 请求')
-    parser.add_argument('--count', type=int, choices=range(1, 11), help='每站每协议请求次数，默认 3，需 --web 或 -a')
+    parser.add_argument('--count', type=int, choices=range(1, 11), help='每站每协议请求次数，扩展模式默认 1，其余默认 3，需 --web、-a 或 --quality')
     parser.add_argument('--geo', action='store_true', help='联网：通过 IP.SB 获取出口归属地及 ASN')
-    parser.add_argument('--show-ip', action='store_true', help='显示完整出口 IP，需 --geo 或 -a')
-    parser.add_argument('--reputation', action='store_true', help='联网：将出口 IP 提交至 AbuseIPDB，需 --geo 或 -a')
+    parser.add_argument('--show-ip', action='store_true', help='显示完整出口 IP，需 --geo、-a 或 --quality')
+    parser.add_argument('--reputation', action='store_true', help='联网：将出口 IP 提交至 AbuseIPDB，需 --geo、-a 或 --quality')
     args = parser.parse_args()
-    if args.all:
+    if not args.quality and (args.cross_check or args.maxmind or args.ipapi or args.mail or args.zen):
+        parser.error('--cross-check / --maxmind / --ipapi / --mail / --zen 需要 --quality')
+    if args.all or args.quality:
         args.geo = args.web = True
     if (args.count or args.details) and not args.web:
-        parser.error('--count / --details 需要 --web 或 -a')
+        parser.error('--count / --details 需要 --web、-a 或 --quality')
     if (args.show_ip or args.reputation) and not args.geo:
-        parser.error('--show-ip / --reputation 需要 --geo 或 -a')
+        parser.error('--show-ip / --reputation 需要 --geo、-a 或 --quality')
     if sys.platform != 'linux':
         parser.error('请在 Linux VPS 运行，非 Windows 客户端。')
     if (args.web or args.geo) and not shutil.which('curl', path=ENV['PATH']):
         parser.error('联网模式需要 curl；不会自动安装。')
-    key = None
-    if args.reputation:
-        if not sys.stdin.isatty():
-            parser.error('需要交互式终端输入密钥。')
-        with warnings.catch_warnings():
-            warnings.simplefilter('error', getpass.GetPassWarning)
-            try:
-                key = getpass.getpass('AbuseIPDB API Key（不显示，仅本次使用）：')
-            except (getpass.GetPassWarning, EOFError):
-                parser.error('无法安全读取密钥。')
-        if not re.fullmatch(r'[a-zA-Z0-9._~-]{12,256}', key):
-            parser.error('密钥格式无效。')
+    key = secret(parser, 'AbuseIPDB API Key') if args.reputation else None
+    headers = {}
+    if args.maxmind:
+        account = secret(parser, 'MaxMind Account ID', r'[0-9]{1,16}')
+        license_key = secret(parser, 'MaxMind License Key')
+        encoded = base64.b64encode(f'{account}:{license_key}'.encode('ascii')).decode('ascii')
+        headers[MAXMIND] = f'Authorization: Basic {encoded}\n'
+    if args.ipapi:
+        headers[IPAPI] = 'Authorization: Bearer ' + secret(parser, 'ipapi.is API Key') + '\n'
+    if args.zen:
+        headers[ZEN] = 'Authorization: Bearer ' + secret(parser, 'Spamhaus HTTPS Query Key') + '\n'
     out = Report(plain=args.no_color)
     started = time.monotonic()
-    count = args.count or 3
+    count = args.count or (1 if args.quality else 3)
     out.section('XDNode VPS Health Check')
     out.row('版本', f'v{VERSION}')
     out.row('检测时间', f'{dt.datetime.now(dt.timezone.utc):%Y-%m-%d %H:%M UTC}')
     modes = []
     if args.geo:
         modes.append('IP.SB')
-    if args.reputation:
-        modes.append('AbuseIPDB')
-    if args.web:
-        modes.append(f'HTTPS 每站 {count} 次')
-    if modes:
+    for enabled, name in ((args.quality, 'IPQuery'), (args.cross_check, 'IPWHOIS + Tor Project'),
+                          (args.maxmind, 'GeoLite'), (args.ipapi, 'ipapi.is'),
+                          (args.reputation, 'AbuseIPDB'), (args.mail, 'Google MX:25'), (args.zen, 'Spamhaus ZEN')):
+        if enabled:
+            modes.append(name)
+    if args.geo or args.web:
         families = ' + '.join(f'IPv{family}' for family in args.families)
-        out.row('检测范围', families + '  /  ' + '  /  '.join(modes), 'line')
+        out.row('检测范围', families + (f'  /  HTTPS 每站 {count} 次' if args.web else ''), 'line')
+        if modes:
+            out.row('查询来源', '、'.join(modes))
         out.note('联网检测，目标可见出口 IP。' + ('本次显示完整地址。' if args.show_ip else '默认隐藏地址。'))
     else:
         out.row('检测范围', '仅本机，未启用联网检查')
     system_info(out)
     local_network(args.families, out)
     security(out)
-    results = {}
+    results, exits = {}, {}
     for family in args.families:
-        if args.geo:
+        if args.quality:
+            exits[family] = quality_info(family, args.show_ip, key, headers, args.details, out, args.cross_check)
+        elif args.geo:
             lookup(family, args.show_ip, key, out)
         if args.web:
-            results[family] = https_summary(family, count, out, args.details)
+            results[family] = https_summary(family, count, out, args.details, args.quality)
+        if args.quality:
+            mail_summary(family, exits[family].verified, args.mail, headers.get(ZEN), out)
     if len(results) == 2:
         compare(out, results[4], results[6])
+        if args.quality:
+            compare_quality(out, exits, results, args.cross_check)
     if args.web:
         out.note('只测 VPS 出口，不跟随跳转。4xx/5xx 计入响应。')
         out.note('HTTP 响应不能证明账号或应用可用。')
     print(out.paint('=' * out.width, 'line'))
     out.row('检测结束', f'用时 {time.monotonic() - started:.1f} 秒')
-    if not modes:
-        out.note('双栈联网检测：python3 -I xdnode_check.py -a')
+    if not (args.geo or args.web):
+        out.note('快速双栈检测：python3 -I xdnode_check.py -a')
+        out.note('六项出口体检：python3 -I xdnode_check.py --quality --cross-check')
 
 
 if __name__ == '__main__':
